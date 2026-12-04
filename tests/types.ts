@@ -42,9 +42,10 @@ const cacheManager: CacheManager = {
   selectCapacityVictim(oldestFirst) {
     for (const pin of oldestFirst) return pin;
   },
-  onDispose(pin, reason, proposed) {
+  onAccess(prefix, path, isHit) {const unusedHit: boolean = isHit;},
+  onDispose(pin: CachePin, reason) {
     const unusedKey: string = pin.key;
-    const unusedProposed: CachePin | undefined = proposed;
+    const unusedRemoved: boolean = NodeFire.evictCachePin(pin);
   }
 };
 NodeFire.setCacheManager(cacheManager);

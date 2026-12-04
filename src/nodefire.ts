@@ -79,21 +79,22 @@ export interface CachePin {
 
 /** Policy and lifecycle hooks for the process-wide pin cache. All hooks are optional. */
 export interface CacheManager {
-  /** keyPrefix + path is the requested key. The same prefix applies to its ancestors. */
-  onAccess?(keyPrefix: string, path: string): void;
+  /** isHit includes both exact and ancestor pins, as in getCacheStats(). */
+  onAccess?(keyPrefix: string, path: string, isHit: boolean): void;
   /** A filtered or cache:false read may use a covering pin. */
   onReadThrough?(query: Query): void;
   /** The listener is NodeFire's callback identity after registration (suitable as a weak key). */
   onAdmit?(pin: CachePin, path: string, listener: object): void;
-  /** Return a pin from this oldest-first iterable, or undefined to defer to the LRU.
-   *  Consume it synchronously. In shadow mode the selection is reported with the actual disposal.
+  /** Return a current pin to evict, or undefined to defer to the LRU. Consume the iterable
+   *  synchronously. A shadow policy records its choice and returns undefined.
    */
   selectCapacityVictim?(oldestFirst: Iterable<CachePin>): CachePin | undefined;
-  onDispose?(pin: CachePin, reason: LRUCache.DisposeReason, proposed?: CachePin): void;
+  onDispose?(pin: CachePin, reason: LRUCache.DisposeReason): void;
 }
 
 interface CacheEntry {
   pin?: CachePin;
+  capacityEviction?: boolean;
   ref: Reference | Query;
   onValue: (snap: DataSnapshot) => void;
   active: boolean;
@@ -116,7 +117,7 @@ type MeasurableSnapshot = DataSnapshot & {
 };
 
 let cache: LRUCache<string, CacheEntry> | null;
-let cacheManager: (CacheManager & {proposedVictim?: CachePin}) | undefined;
+let cacheManager: CacheManager | undefined;
 let cacheHits = 0, cacheMisses = 0;
 const serverTimeOffsets = {}, serverDisconnects = {}, simulators = {};
 const operationInterceptors: Record<OperationInterceptorTrigger, InterceptOperationsCallback[]> = {
@@ -494,11 +495,12 @@ export default class NodeFire<
       if (deferFirstMeasurement) cacheManager?.onReadThrough?.(this.$ref);
       return;  // don't cache queries
     }
+    const entries = cache;
     const keyPrefix = getCacheKeyPrefix(this);
-    const key = keyPrefix + this.path;
+    const path = this.path;
+    const key = keyPrefix + path;
     let isHit = false;
-    let cachedPath = this.path;
-    cacheManager?.onAccess?.(keyPrefix, cachedPath);
+    let cachedPath = path;
     while (true) {
       // Probe ancestors without changing their LRU recency.
       if (cache.has(keyPrefix + cachedPath)) {
@@ -509,25 +511,27 @@ export default class NodeFire<
       if (cachedPath === '/') break;
       cachedPath = cachedPath.slice(0, cachedPath.lastIndexOf('/')) || '/';
     }
-    if (!isHit) {
-      cacheMisses++;
-    } else if (cachedPath === this.path) {
+    if (!isHit) cacheMisses++;
+    cacheManager?.onAccess?.(keyPrefix, path, isHit);
+    if (entries !== cache) return;
+    if (isHit && cachedPath === path) {
       // Refresh recency without adding another listener.
       return cache.get(key);
     }
     const entry = createCacheEntry(this.$ref, deferFirstMeasurement);
     const manager = cacheManager;
     if (manager?.selectCapacityVictim && cache.size === cache.max) {
-      const oldestFirst = oldestCachePins(cache);
-      manager.proposedVictim = manager.selectCapacityVictim(oldestFirst);
+      const oldestFirst = oldestCachePins(entries);
+      const victim = manager.selectCapacityVictim(oldestFirst);
       oldestFirst.return();
+      // A policy can explicitly release pins, replace the manager, or resize the cache.
+      if (entries === cache && manager === cacheManager && victim && entries.size === entries.max) {
+        removeCachePin(victim, true);
+      }
+      if (entries !== cache) return;
     }
-    try {
-      // The LRU calls dispose synchronously. Scope the recommendation to this admission.
-      cache.set(key, entry);
-    } finally {
-      if (manager) manager.proposedVictim = undefined;
-    }
+    cache.set(key, entry);
+    if (!entry.active) return;
     try {
       entry.ref.on('value', entry.onValue, () => {
         if (entry.active) cache!.delete(key);
@@ -981,8 +985,8 @@ export default class NodeFire<
   }
 
   /**
-   * Install a cache manager in shadow mode. The LRU makes every eviction. Pass no manager to
-   * detach it. Registration starts with subsequent activity and does not replay admissions.
+   * Install a cache manager, or pass no manager to detach it. Registration starts with
+   * subsequent activity. Returning undefined from capacity selection leaves eviction to the LRU.
    */
   static setCacheManager(manager?: CacheManager): void {
     if (!manager) {
@@ -1015,6 +1019,11 @@ export default class NodeFire<
     cacheManager = registration;
   }
 
+  /** Evict this residency if it is still current. A stale pin cannot remove its replacement. */
+  static evictCachePin(pin: CachePin): boolean {
+    return removeCachePin(pin, false);
+  }
+
   /**
    * Sets the maximum number of values to keep pinned and updated in the cache.  The cache is not
    * used unless you set a non-zero maximum.  Setting a new size clears the cache.
@@ -1023,13 +1032,18 @@ export default class NodeFire<
   static setCacheSize(max: number): void {
     if (cache) cache.clear();
     if (max) {
-      cache = new LRUCache({max, dispose(entry, key, reason) {
-        const manager = cacheManager;
-        manager?.onDispose?.(getCachePin(entry, key), reason,
-          reason === 'evict' ? manager.proposedVictim : undefined);
-        entry.active = false;
-        entry.ref.off('value', entry.onValue);
-      }});
+      cache = new LRUCache({
+        max,
+        dispose(entry) {
+          entry.active = false;
+          entry.ref.off('value', entry.onValue);
+        },
+        disposeAfter(entry, key, reason) {
+          // The manager can safely release another pin once the LRU finishes this removal.
+          cacheManager?.onDispose?.(
+            getCachePin(entry, key), entry.capacityEviction ? 'evict' : reason);
+        }
+      });
     } else {
       cache = null;
     }
@@ -1309,6 +1323,14 @@ function noopCallback() {/* empty */}
 // A retained pin contains only its scoped key. It cannot keep a listener or snapshot alive.
 function getCachePin(entry: CacheEntry, key: string): CachePin {
   return entry.pin ??= Object.freeze({key});
+}
+
+function removeCachePin(pin: CachePin, forCapacity: boolean): boolean {
+  if (!cache) return false;
+  const entry = cache.peek(pin.key);
+  if (!entry || entry.pin !== pin) return false;
+  entry.capacityEviction = forCapacity;
+  return cache.delete(pin.key);
 }
 
 function *oldestCachePins(entries: LRUCache<string, CacheEntry>): Generator<CachePin, void> {

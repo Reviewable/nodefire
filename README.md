@@ -193,21 +193,27 @@ static interceptOperations(callback, trigger = 'before')
  * Install a policy for the process-wide pin cache. Pass no manager to detach it. The manager
  * starts receiving calls with the next operation. Each of its methods is optional.
  *
- * onAccess(keyPrefix, path) runs before a pin, including a hit on an ancestor.
+ * onAccess(keyPrefix, path, isHit) reports whether the path or an ancestor was pinned at lookup.
  * onReadThrough(query) reports a filtered or uncached read that may use a covering pin.
  * onAdmit(pin, path, listener) supplies the identity of the registered value listener.
  * A CachePin contains only its scoped key. Its identity lasts for one residency, so a policy
  * can retain it across an idle interval and distinguish a later admission of the same key.
  *
- * selectCapacityVictim(oldestFirst) may return a pin from the iterable or defer to the LRU
- * by returning undefined. Iteration is synchronous and preserves recency. Registration runs
- * the policy in shadow mode by default. The LRU removes its ordinary victim, and onDispose(pin, reason,
- * proposed) receives both choices. For other removals, proposed is undefined.
+ * selectCapacityVictim(oldestFirst) can return a current pin to evict. Returning undefined or
+ * a stale pin leaves the choice to the LRU. Iteration is synchronous and preserves recency.
+ * A shadow policy can record its preferred victim and return undefined. onDispose(pin, reason)
+ * reports the actual removal, including 'evict' for either kind of capacity decision.
  *
  * A thrown exception or rejected promise detaches that registration. The cache operation
  * proceeds. Capacity selection must return synchronously.
  */
 static setCacheManager(manager?)
+
+/**
+ * Evict the exact residency, for example when an idle timer expires. Returns true if the pin
+ * was still current and was removed. Explicit removals report 'delete' to onDispose.
+ */
+static evictCachePin(pin)
 
 /**
  * Sets the maximum number of values to keep pinned and updated in the cache.  The cache is not used
