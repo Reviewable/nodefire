@@ -190,6 +190,20 @@ enablePermissionDebugging(legacySecret)
 static interceptOperations(callback, trigger = 'before')
 
 /**
+ * Observe subsequent activity on the process-wide pin cache. Pass no callback to detach it.
+ * The callback receives a discriminated CacheEvent with one of these types:
+ * - access: the database key prefix and requested path, before a pin, including direct hits.
+ * - readThrough: the Firebase query for a filtered or uncached read that may use a covering pin.
+ * - admit: the scoped key, path and opaque value-listener identity after registration.
+ * - capacity: a read-only iterable of resident keys, oldest first, just before capacity eviction.
+ *   Consume the needed keys synchronously while the order applies.
+ * - dispose: the removed key and the LRU removal reason, including explicit removal and eviction.
+ * A thrown error or rejected observer promise detaches that registration. Reads, admissions and
+ * removals continue independently of observer results.
+ */
+static setCacheObserver(callback?)
+
+/**
  * Sets the maximum number of values to keep pinned and updated in the cache.  The cache is not used
  * unless you set a non-zero maximum.  Setting a new size clears the cache.
  * @param {number} max The maximum number of values to keep pinned in the cache.

@@ -129,8 +129,84 @@ function getSizeStats() {
 }
 
 afterEach(() => {
+  NodeFire.setCacheObserver();
   NodeFire.setCacheSize(0);
   NodeFire.resetCacheStats();
+});
+
+test('reports cache uses and actual evictions without promoting the observed keys', async () => {
+  const raw = new FakeReference();
+  const root = new NodeFire(raw);
+  const a = root.childRaw('a'), b = root.childRaw('b'), c = root.childRaw('c');
+  for (const path of ['/a', '/b']) raw.emit(path, snapshot(1));
+  const query = _.create(a.$ref);
+  Object.defineProperty(query, 'ref', {value: a.$ref});
+  query.isEqual = other => query === other;
+  const filtered = new NodeFire(query);
+
+  const events = [];
+  NodeFire.setCacheSize(2);
+  NodeFire.setCacheObserver(event => {
+    events.push(event.type === 'capacity' ?
+      {type: 'capacity', keys: [...event.oldestKeys]} : event);
+  });
+  a.cache();
+  await b.transaction(() => undefined);
+  assert.equal(await a.get(), 1);  // A becomes newest through the ordinary cache hit.
+  assert.equal(await a.get({cache: false}), 1);
+  filtered.cache();  // Explicit pinning of queries is a no-op.
+  assert.equal(await filtered.get(), 1);
+  c.cache();
+  assert.deepEqual(_.map(events, 'type'), [
+    'access', 'admit', 'access', 'admit', 'access', 'readThrough', 'readThrough',
+    'access', 'capacity', 'dispose', 'admit'
+  ]);
+  const [firstUse, first, , second, , uncached, queryRead, , capacity, victim] = events;
+  assert.equal(first.key, firstUse.keyPrefix + '/a');
+  assert.equal(first.listener, raw.events.callbacks.get('/a').keys().next().value);
+  assert.equal(uncached.query, a.$ref);
+  assert.equal(queryRead.query, query);
+  assert.deepEqual(capacity.keys, [second.key, first.key]);
+  assert.deepEqual(victim, {type: 'dispose', key: second.key, reason: 'evict'});
+  assert.equal(b.uncache(), false);
+  assert.equal(a.uncache(), true);
+  assert.deepEqual(events.at(-1), {type: 'dispose', key: first.key, reason: 'delete'});
+  const count = events.length;
+  NodeFire.setCacheObserver();
+  c.cache();
+  assert.equal(events.length, count);
+});
+
+test('a failing capacity observer leaves eviction and listener removal intact', () => {
+  const raw = new FakeReference();
+  const root = new NodeFire(raw);
+  NodeFire.setCacheSize(1);
+  root.childRaw('a').cache();
+  const events = [];
+  NodeFire.setCacheObserver(event => {
+    events.push(event.type);
+    if (event.type === 'capacity') throw Error('diagnostic failure');
+  });
+  root.childRaw('b').cache();
+  assert.deepEqual(events, ['access', 'capacity']);
+  assert.equal(raw.events.callbacks.get('/a').size, 0);
+  assert.equal(raw.events.callbacks.get('/b').size, 1);
+  assert.equal(root.childRaw('b').uncache(), true);
+  assert.deepEqual(events, ['access', 'capacity']);
+});
+
+test('a late observer rejection leaves a replacement observer installed', async () => {
+  NodeFire.setCacheSize(1);
+  const ref = new NodeFire(new FakeReference()).childRaw('value');
+  const old = Promise.withResolvers();
+  NodeFire.setCacheObserver(() => old.promise);
+  ref.cache();
+  const events = [];
+  NodeFire.setCacheObserver(event => {events.push(event.type);});
+  old.reject(Error('late failure'));
+  await nextTurn();
+  ref.cache();
+  assert.deepEqual(events, ['access']);
 });
 
 test('counts a cached ancestor as a cache hit', () => {

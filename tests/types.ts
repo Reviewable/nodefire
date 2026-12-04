@@ -1,6 +1,6 @@
 import type {Reference} from 'firebase-admin/database';
 import NodeFire, {
-  type CacheStats, type ChildNodeFireOf, type InterceptOperationsCallback,
+  type CacheEvent, type CacheStats, type ChildNodeFireOf, type InterceptOperationsCallback,
   type OnDisconnect, type OperationDescriptor, type OperationInterceptorTrigger
 } from '../src';
 
@@ -37,6 +37,12 @@ void untyped.push({value: 1}, {timeout: 1000, debugPermissionDenied: false});
 void untyped.transaction(value => value, {
   timeout: 1000, debugPermissionDenied: false, prefetchValue: false, detectStuck: 5
 });
+NodeFire.setCacheObserver((event: CacheEvent) => {
+  if (event.type === 'capacity') {
+    const unusedKeys: Iterable<string> = event.oldestKeys;
+  }
+});
+NodeFire.setCacheObserver();
 const unusedCacheStats: CacheStats = NodeFire.getCacheStats();
 const unusedCacheCount: number = unusedCacheStats.count;
 const unusedCacheMaxSize: number = unusedCacheStats.maxSize;

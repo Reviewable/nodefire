@@ -72,6 +72,18 @@ export interface CacheStats {
   pendingSizeCount: number;
 }
 
+/** Events from the process-wide pin cache, in the order in which they occur. */
+export type CacheEvent =
+  // keyPrefix + path identifies this pin. The same prefix applies to its ancestors.
+  | {readonly type: 'access'; readonly keyPrefix: string; readonly path: string}
+  // A filtered or cache:false read can use a pin without admitting one.
+  | {readonly type: 'readThrough'; readonly query: Query}
+  // The listener is NodeFire's callback identity after registration (suitable as a weak key).
+  | {readonly type: 'admit'; readonly key: string; readonly path: string; readonly listener: object}
+  // Consume only the required keys during the callback. Iteration leaves recency intact.
+  | {readonly type: 'capacity'; readonly oldestKeys: Iterable<string>}
+  | {readonly type: 'dispose'; readonly key: string; readonly reason: LRUCache.DisposeReason};
+
 interface CacheEntry {
   ref: Reference | Query;
   onValue: (snap: DataSnapshot) => void;
@@ -95,6 +107,7 @@ type MeasurableSnapshot = DataSnapshot & {
 };
 
 let cache: LRUCache<string, CacheEntry> | null;
+let cacheObserver: ((event: CacheEvent) => void) | undefined;
 let cacheHits = 0, cacheMisses = 0;
 const serverTimeOffsets = {}, serverDisconnects = {}, simulators = {};
 const operationInterceptors: Record<OperationInterceptorTrigger, InterceptOperationsCallback[]> = {
@@ -436,6 +449,7 @@ export default class NodeFire<
     return invoke(
       {ref: this, method: 'get', args: []}, options,
       (opts: {cache?: boolean}) => {
+        if (cache && opts.cache === false) cacheObserver?.({type: 'readThrough', query: this.$ref});
         const entry = opts.cache === false ? undefined : this._pin(true);
         if (!entry || entry.fresh) {
           return this.$ref.once('value').then(snap => getNormalValue<Root>(snap));
@@ -467,11 +481,15 @@ export default class NodeFire<
 
   private _pin(deferFirstMeasurement: boolean): CacheEntry | undefined {
     if (!cache) return;
-    if (!this.$ref.isEqual(this.$ref.ref)) return;  // don't cache queries
+    if (!this.$ref.isEqual(this.$ref.ref)) {
+      if (deferFirstMeasurement) cacheObserver?.({type: 'readThrough', query: this.$ref});
+      return;  // don't cache queries
+    }
     const keyPrefix = getCacheKeyPrefix(this);
     const key = keyPrefix + this.path;
     let isHit = false;
     let cachedPath = this.path;
+    cacheObserver?.({type: 'access', keyPrefix, path: cachedPath});
     while (true) {
       // Probe ancestors without changing their LRU recency.
       if (cache.has(keyPrefix + cachedPath)) {
@@ -489,6 +507,9 @@ export default class NodeFire<
       return cache.get(key);
     }
     const entry = createCacheEntry(this.$ref, deferFirstMeasurement);
+    if (cacheObserver && cache.size === cache.max) {
+      cacheObserver({type: 'capacity', oldestKeys: cache.rkeys()});
+    }
     cache.set(key, entry);
     try {
       entry.ref.on('value', entry.onValue, () => {
@@ -497,6 +518,9 @@ export default class NodeFire<
     } catch (error) {
       if (entry.active) cache.delete(key);
       throw error;
+    }
+    if (entry.active) {
+      cacheObserver?.({type: 'admit', key, path: this.path, listener: entry.onValue});
     }
     return entry;
   }
@@ -940,6 +964,31 @@ export default class NodeFire<
   }
 
   /**
+   * Observe subsequent cache activity. Pass no observer to detach it. Registration doesn't
+   * replay existing pins. A failing observer is detached without interrupting the cache operation.
+   */
+  static setCacheObserver(observer?: (event: CacheEvent) => unknown): void {
+    if (!observer) {
+      cacheObserver = undefined;
+      return;
+    }
+    const notify = (event: CacheEvent) => {
+      try {
+        const result = observer(event);
+        if (result && _.isFunction((result as PromiseLike<unknown>).then)) {
+          void Promise.resolve(result).catch(detach);
+        }
+      } catch {
+        detach();
+      }
+    };
+    function detach() {
+      if (cacheObserver === notify) cacheObserver = undefined;
+    }
+    cacheObserver = notify;
+  }
+
+  /**
    * Sets the maximum number of values to keep pinned and updated in the cache.  The cache is not
    * used unless you set a non-zero maximum.  Setting a new size clears the cache.
    * @param {number} max The maximum number of values to keep pinned in the cache.
@@ -947,7 +996,8 @@ export default class NodeFire<
   static setCacheSize(max: number): void {
     if (cache) cache.clear();
     if (max) {
-      cache = new LRUCache({max, dispose(entry) {
+      cache = new LRUCache({max, dispose(entry, key, reason) {
+        cacheObserver?.({type: 'dispose', key, reason});
         entry.active = false;
         entry.ref.off('value', entry.onValue);
       }});
