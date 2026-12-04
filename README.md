@@ -190,18 +190,24 @@ enablePermissionDebugging(legacySecret)
 static interceptOperations(callback, trigger = 'before')
 
 /**
- * Observe subsequent activity on the process-wide pin cache. Pass no callback to detach it.
- * The callback receives a discriminated CacheEvent with one of these types:
- * - access: the database key prefix and requested path, before a pin, including direct hits.
- * - readThrough: the Firebase query for a filtered or uncached read that may use a covering pin.
- * - admit: the scoped key, path and opaque value-listener identity after registration.
- * - capacity: a read-only iterable of resident keys, oldest first, just before capacity eviction.
- *   Consume the needed keys synchronously while the order applies.
- * - dispose: the removed key and the LRU removal reason, including explicit removal and eviction.
- * A thrown error or rejected observer promise detaches that registration. Reads, admissions and
- * removals continue independently of observer results.
+ * Install a policy for the process-wide pin cache. Pass no manager to detach it. The manager
+ * starts receiving calls with the next operation. Each of its methods is optional.
+ *
+ * onAccess(keyPrefix, path) runs before a pin, including a hit on an ancestor.
+ * onReadThrough(query) reports a filtered or uncached read that may use a covering pin.
+ * onAdmit(pin, path, listener) supplies the identity of the registered value listener.
+ * A CachePin contains only its scoped key. Its identity lasts for one residency, so a policy
+ * can retain it across an idle interval and distinguish a later admission of the same key.
+ *
+ * selectCapacityVictim(oldestFirst) may return a pin from the iterable or defer to the LRU
+ * by returning undefined. Iteration is synchronous and preserves recency. Registration runs
+ * the policy in shadow mode by default. The LRU removes its ordinary victim, and onDispose(pin, reason,
+ * proposed) receives both choices. For other removals, proposed is undefined.
+ *
+ * A thrown exception or rejected promise detaches that registration. The cache operation
+ * proceeds. Capacity selection must return synchronously.
  */
-static setCacheObserver(callback?)
+static setCacheManager(manager?)
 
 /**
  * Sets the maximum number of values to keep pinned and updated in the cache.  The cache is not used

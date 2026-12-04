@@ -129,12 +129,12 @@ function getSizeStats() {
 }
 
 afterEach(() => {
-  NodeFire.setCacheObserver();
+  NodeFire.setCacheManager();
   NodeFire.setCacheSize(0);
   NodeFire.resetCacheStats();
 });
 
-test('reports cache uses and actual evictions without promoting the observed keys', async () => {
+test('reports pin uses and compares a management decision with the actual LRU victim', async () => {
   const raw = new FakeReference();
   const root = new NodeFire(raw);
   const a = root.childRaw('a'), b = root.childRaw('b'), c = root.childRaw('c');
@@ -146,9 +146,16 @@ test('reports cache uses and actual evictions without promoting the observed key
 
   const events = [];
   NodeFire.setCacheSize(2);
-  NodeFire.setCacheObserver(event => {
-    events.push(event.type === 'capacity' ?
-      {type: 'capacity', keys: [...event.oldestKeys]} : event);
+  NodeFire.setCacheManager({
+    onAccess(prefix, path) {events.push({type: 'access', key: prefix + path});},
+    onReadThrough(ref) {events.push({type: 'readThrough', query: ref});},
+    onAdmit(pin, path, listener) {events.push({type: 'admit', pin, path, listener});},
+    selectCapacityVictim(oldestFirst) {
+      const pins = [...oldestFirst];
+      events.push({type: 'capacity', pins});
+      return pins[1];  // Deliberately choose the newer pin.
+    },
+    onDispose(pin, reason, proposed) {events.push({type: 'dispose', pin, reason, proposed});}
   });
   a.cache();
   await b.transaction(() => undefined);
@@ -162,30 +169,39 @@ test('reports cache uses and actual evictions without promoting the observed key
     'access', 'capacity', 'dispose', 'admit'
   ]);
   const [firstUse, first, , second, , uncached, queryRead, , capacity, victim] = events;
-  assert.equal(first.key, firstUse.keyPrefix + '/a');
+  assert.deepEqual(first.pin, {key: firstUse.key});
   assert.equal(first.listener, raw.events.callbacks.get('/a').keys().next().value);
   assert.equal(uncached.query, a.$ref);
   assert.equal(queryRead.query, query);
-  assert.deepEqual(capacity.keys, [second.key, first.key]);
-  assert.deepEqual(victim, {type: 'dispose', key: second.key, reason: 'evict'});
+  assert.equal(capacity.pins[0], second.pin);
+  assert.equal(victim.pin, second.pin);
+  assert.equal(victim.proposed, first.pin);
+  assert.equal(victim.reason, 'evict');
   assert.equal(b.uncache(), false);
   assert.equal(a.uncache(), true);
-  assert.deepEqual(events.at(-1), {type: 'dispose', key: first.key, reason: 'delete'});
+  assert.equal(events.at(-1).pin, first.pin);
+  assert.equal(events.at(-1).reason, 'delete');
+  assert.equal(events.at(-1).proposed, undefined);
+
+  a.cache();
+  assert.equal(events.at(-1).pin.key, first.pin.key);
+  assert.notEqual(events.at(-1).pin, first.pin);  // The previous idle interval ended.
   const count = events.length;
-  NodeFire.setCacheObserver();
+  NodeFire.setCacheManager();
   c.cache();
   assert.equal(events.length, count);
 });
 
-test('a failing capacity observer leaves eviction and listener removal intact', () => {
+test('a failing capacity policy leaves eviction and listener removal intact', () => {
   const raw = new FakeReference();
   const root = new NodeFire(raw);
   NodeFire.setCacheSize(1);
   root.childRaw('a').cache();
   const events = [];
-  NodeFire.setCacheObserver(event => {
-    events.push(event.type);
-    if (event.type === 'capacity') throw Error('diagnostic failure');
+  NodeFire.setCacheManager({
+    onAccess() {events.push('access');},
+    selectCapacityVictim() {events.push('capacity'); throw Error('policy failure');},
+    onDispose() {events.push('dispose');}
   });
   root.childRaw('b').cache();
   assert.deepEqual(events, ['access', 'capacity']);
@@ -195,14 +211,35 @@ test('a failing capacity observer leaves eviction and listener removal intact', 
   assert.deepEqual(events, ['access', 'capacity']);
 });
 
-test('a late observer rejection leaves a replacement observer installed', async () => {
+test('closing a capacity decision releases its iterator and supports deferring to the LRU', () => {
+  const root = new NodeFire(new FakeReference());
+  NodeFire.setCacheSize(2);
+  root.childRaw('a').cache();
+  root.childRaw('b').cache();
+  let candidates, oldest, victim;
+  NodeFire.setCacheManager({
+    selectCapacityVictim(oldestFirst) {
+      candidates = oldestFirst[Symbol.iterator]();
+      oldest = candidates.next().value;
+    },
+    onDispose(pin, reason, proposed) {victim = {pin, reason, proposed};}
+  });
+  root.childRaw('c').cache();
+  assert.equal(candidates.next().done, true);
+  assert.ok(_.endsWith(oldest.key, '/a'));
+  assert.equal(victim.pin, oldest);
+  assert.equal(victim.reason, 'evict');
+  assert.equal(victim.proposed, undefined);
+});
+
+test('a late rejection leaves a replacement cache manager installed', async () => {
   NodeFire.setCacheSize(1);
   const ref = new NodeFire(new FakeReference()).childRaw('value');
   const old = Promise.withResolvers();
-  NodeFire.setCacheObserver(() => old.promise);
+  NodeFire.setCacheManager({onAccess: () => old.promise});
   ref.cache();
   const events = [];
-  NodeFire.setCacheObserver(event => {events.push(event.type);});
+  NodeFire.setCacheManager({onAccess: () => {events.push('access');}});
   old.reject(Error('late failure'));
   await nextTurn();
   ref.cache();

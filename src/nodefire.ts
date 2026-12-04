@@ -72,19 +72,28 @@ export interface CacheStats {
   pendingSizeCount: number;
 }
 
-/** Events from the process-wide pin cache, in the order in which they occur. */
-export type CacheEvent =
-  // keyPrefix + path identifies this pin. The same prefix applies to its ancestors.
-  | {readonly type: 'access'; readonly keyPrefix: string; readonly path: string}
-  // A filtered or cache:false read can use a pin without admitting one.
-  | {readonly type: 'readThrough'; readonly query: Query}
-  // The listener is NodeFire's callback identity after registration (suitable as a weak key).
-  | {readonly type: 'admit'; readonly key: string; readonly path: string; readonly listener: object}
-  // Consume only the required keys during the callback. Iteration leaves recency intact.
-  | {readonly type: 'capacity'; readonly oldestKeys: Iterable<string>}
-  | {readonly type: 'dispose'; readonly key: string; readonly reason: LRUCache.DisposeReason};
+/** Identity of one residency. Re-admitting the same scoped key creates a different pin. */
+export interface CachePin {
+  readonly key: string;
+}
+
+/** Policy and lifecycle hooks for the process-wide pin cache. All hooks are optional. */
+export interface CacheManager {
+  /** keyPrefix + path is the requested key. The same prefix applies to its ancestors. */
+  onAccess?(keyPrefix: string, path: string): void;
+  /** A filtered or cache:false read may use a covering pin. */
+  onReadThrough?(query: Query): void;
+  /** The listener is NodeFire's callback identity after registration (suitable as a weak key). */
+  onAdmit?(pin: CachePin, path: string, listener: object): void;
+  /** Return a pin from this oldest-first iterable, or undefined to defer to the LRU.
+   *  Consume it synchronously. In shadow mode the selection is reported with the actual disposal.
+   */
+  selectCapacityVictim?(oldestFirst: Iterable<CachePin>): CachePin | undefined;
+  onDispose?(pin: CachePin, reason: LRUCache.DisposeReason, proposed?: CachePin): void;
+}
 
 interface CacheEntry {
+  pin?: CachePin;
   ref: Reference | Query;
   onValue: (snap: DataSnapshot) => void;
   active: boolean;
@@ -107,7 +116,7 @@ type MeasurableSnapshot = DataSnapshot & {
 };
 
 let cache: LRUCache<string, CacheEntry> | null;
-let cacheObserver: ((event: CacheEvent) => void) | undefined;
+let cacheManager: (CacheManager & {proposedVictim?: CachePin}) | undefined;
 let cacheHits = 0, cacheMisses = 0;
 const serverTimeOffsets = {}, serverDisconnects = {}, simulators = {};
 const operationInterceptors: Record<OperationInterceptorTrigger, InterceptOperationsCallback[]> = {
@@ -449,7 +458,7 @@ export default class NodeFire<
     return invoke(
       {ref: this, method: 'get', args: []}, options,
       (opts: {cache?: boolean}) => {
-        if (cache && opts.cache === false) cacheObserver?.({type: 'readThrough', query: this.$ref});
+        if (cache && opts.cache === false) cacheManager?.onReadThrough?.(this.$ref);
         const entry = opts.cache === false ? undefined : this._pin(true);
         if (!entry || entry.fresh) {
           return this.$ref.once('value').then(snap => getNormalValue<Root>(snap));
@@ -482,14 +491,14 @@ export default class NodeFire<
   private _pin(deferFirstMeasurement: boolean): CacheEntry | undefined {
     if (!cache) return;
     if (!this.$ref.isEqual(this.$ref.ref)) {
-      if (deferFirstMeasurement) cacheObserver?.({type: 'readThrough', query: this.$ref});
+      if (deferFirstMeasurement) cacheManager?.onReadThrough?.(this.$ref);
       return;  // don't cache queries
     }
     const keyPrefix = getCacheKeyPrefix(this);
     const key = keyPrefix + this.path;
     let isHit = false;
     let cachedPath = this.path;
-    cacheObserver?.({type: 'access', keyPrefix, path: cachedPath});
+    cacheManager?.onAccess?.(keyPrefix, cachedPath);
     while (true) {
       // Probe ancestors without changing their LRU recency.
       if (cache.has(keyPrefix + cachedPath)) {
@@ -507,10 +516,18 @@ export default class NodeFire<
       return cache.get(key);
     }
     const entry = createCacheEntry(this.$ref, deferFirstMeasurement);
-    if (cacheObserver && cache.size === cache.max) {
-      cacheObserver({type: 'capacity', oldestKeys: cache.rkeys()});
+    const manager = cacheManager;
+    if (manager?.selectCapacityVictim && cache.size === cache.max) {
+      const oldestFirst = oldestCachePins(cache);
+      manager.proposedVictim = manager.selectCapacityVictim(oldestFirst);
+      oldestFirst.return();
     }
-    cache.set(key, entry);
+    try {
+      // The LRU calls dispose synchronously. Scope the recommendation to this admission.
+      cache.set(key, entry);
+    } finally {
+      if (manager) manager.proposedVictim = undefined;
+    }
     try {
       entry.ref.on('value', entry.onValue, () => {
         if (entry.active) cache!.delete(key);
@@ -520,7 +537,7 @@ export default class NodeFire<
       throw error;
     }
     if (entry.active) {
-      cacheObserver?.({type: 'admit', key, path: this.path, listener: entry.onValue});
+      cacheManager?.onAdmit?.(getCachePin(entry, key), this.path, entry.onValue);
     }
     return entry;
   }
@@ -964,28 +981,38 @@ export default class NodeFire<
   }
 
   /**
-   * Observe subsequent cache activity. Pass no observer to detach it. Registration doesn't
-   * replay existing pins. A failing observer is detached without interrupting the cache operation.
+   * Install a cache manager in shadow mode. The LRU makes every eviction. Pass no manager to
+   * detach it. Registration starts with subsequent activity and does not replay admissions.
    */
-  static setCacheObserver(observer?: (event: CacheEvent) => unknown): void {
-    if (!observer) {
-      cacheObserver = undefined;
+  static setCacheManager(manager?: CacheManager): void {
+    if (!manager) {
+      cacheManager = undefined;
       return;
     }
-    const notify = (event: CacheEvent) => {
-      try {
-        const result = observer(event);
-        if (result && _.isFunction((result as PromiseLike<unknown>).then)) {
-          void Promise.resolve(result).catch(detach);
-        }
-      } catch {
-        detach();
-      }
+    const registration: CacheManager = {
+      onAccess: guard(manager.onAccess), onReadThrough: guard(manager.onReadThrough),
+      onAdmit: guard(manager.onAdmit), selectCapacityVictim: guard(manager.selectCapacityVictim),
+      onDispose: guard(manager.onDispose)
     };
-    function detach() {
-      if (cacheObserver === notify) cacheObserver = undefined;
+    function guard<Args extends unknown[], Result>(method?: (...args: Args) => Result) {
+      if (!method) return;
+      return (...args: Args) => {
+        try {
+          const result = method.apply(manager, args);
+          if (result && _.isFunction((result as PromiseLike<unknown>).then)) {
+            void Promise.resolve(result).catch(detach);
+            return;
+          }
+          return result;
+        } catch {
+          detach();
+        }
+      };
     }
-    cacheObserver = notify;
+    function detach() {
+      if (cacheManager === registration) cacheManager = undefined;
+    }
+    cacheManager = registration;
   }
 
   /**
@@ -997,7 +1024,9 @@ export default class NodeFire<
     if (cache) cache.clear();
     if (max) {
       cache = new LRUCache({max, dispose(entry, key, reason) {
-        cacheObserver?.({type: 'dispose', key, reason});
+        const manager = cacheManager;
+        manager?.onDispose?.(getCachePin(entry, key), reason,
+          reason === 'evict' ? manager.proposedVictim : undefined);
         entry.active = false;
         entry.ref.off('value', entry.onValue);
       }});
@@ -1276,6 +1305,15 @@ function wrapReject(
 }
 
 function noopCallback() {/* empty */}
+
+// A retained pin contains only its scoped key. It cannot keep a listener or snapshot alive.
+function getCachePin(entry: CacheEntry, key: string): CachePin {
+  return entry.pin ??= Object.freeze({key});
+}
+
+function *oldestCachePins(entries: LRUCache<string, CacheEntry>): Generator<CachePin, void> {
+  for (const key of entries.rkeys()) yield getCachePin(entries.peek(key)!, key);
+}
 
 function getCacheKeyPrefix(ref: AnyNodeFire): string {
   return ref.database.app.name + '\0' + ref.$ref.ref.root.toString() + '\0';
