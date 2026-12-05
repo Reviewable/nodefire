@@ -234,6 +234,51 @@ test('closing a capacity decision releases its iterator and supports deferring t
   assert.equal(victim.reason, 'evict');
 });
 
+test('callbacks can release pins and choose a victim but cannot reconfigure the cache', () => {
+  const raw = new FakeReference();
+  const root = new NodeFire(raw);
+  NodeFire.setCacheSize(3);
+  for (const path of ['a', 'b', 'c']) root.childRaw(path).cache();
+  const disposed = [];
+  NodeFire.setCacheManager({
+    onAccess() {
+      assert.throws(() => NodeFire.setCacheSize(0), /from a callback/);
+    },
+    selectCapacityVictim(oldestFirst) {
+      const [oldest, , newest] = oldestFirst;
+      NodeFire.evictCachePin(oldest);  // Runs a nested onDispose and frees a slot.
+      assert.throws(() => NodeFire.setCacheManager({}), /from a callback/);
+      assert.throws(() => NodeFire.setCacheManager(), /from a callback/);
+      return newest;
+    },
+    onDispose(pin, reason) {disposed.push([pin.key.slice(-2), reason]);}
+  });
+  root.childRaw('d').cache();
+  assert.deepEqual(disposed, [['/a', 'delete'], ['/c', 'evict']]);
+  assert.equal(NodeFire.getCacheStats().maxSize, 3);
+  const listeners = _.map(['a', 'b', 'c', 'd'], path => raw.events.callbacks.get('/' + path).size);
+  assert.deepEqual(listeners, [0, 1, 0, 1]);
+});
+
+test('uncaching an incoming pin during disposal skips its listener registration', () => {
+  const raw = new FakeReference();
+  const root = new NodeFire(raw);
+  const incoming = root.childRaw('incoming');
+  NodeFire.setCacheSize(1);
+  root.childRaw('oldest').cache();
+  let removed;
+  NodeFire.setCacheManager({
+    onDispose(pin, reason) {
+      if (reason === 'evict') removed = incoming.uncache();
+    }
+  });
+  incoming.cache();
+  assert.equal(removed, true);
+  assert.equal(NodeFire.getCacheCount(), 0);
+  assert.equal(raw.events.callbacks.get('/oldest').size, 0);
+  assert.equal(raw.events.callbacks.has('/incoming'), false);
+});
+
 test('a stale capacity decision falls back to the LRU and explicit eviction is reentrant', () => {
   const raw = new FakeReference();
   const root = new NodeFire(raw);

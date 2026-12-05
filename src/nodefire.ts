@@ -118,6 +118,7 @@ type MeasurableSnapshot = DataSnapshot & {
 
 let cache: LRUCache<string, CacheEntry> | null;
 let cacheManager: CacheManager | undefined;
+let cacheManagerCallbackDepth = 0;
 let cacheHits = 0, cacheMisses = 0;
 const serverTimeOffsets = {}, serverDisconnects = {}, simulators = {};
 const operationInterceptors: Record<OperationInterceptorTrigger, InterceptOperationsCallback[]> = {
@@ -495,7 +496,6 @@ export default class NodeFire<
       if (deferFirstMeasurement) cacheManager?.onReadThrough?.(this.$ref);
       return;  // don't cache queries
     }
-    const entries = cache;
     const keyPrefix = getCacheKeyPrefix(this);
     const path = this.path;
     const key = keyPrefix + path;
@@ -513,24 +513,19 @@ export default class NodeFire<
     }
     if (!isHit) cacheMisses++;
     cacheManager?.onAccess?.(keyPrefix, path, isHit);
-    if (entries !== cache) return;
     if (isHit && cachedPath === path) {
       // Refresh recency without adding another listener.
       return cache.get(key);
     }
     const entry = createCacheEntry(this.$ref, deferFirstMeasurement);
-    const manager = cacheManager;
-    if (manager?.selectCapacityVictim && cache.size === cache.max) {
-      const oldestFirst = oldestCachePins(entries);
-      const victim = manager.selectCapacityVictim(oldestFirst);
+    if (cacheManager?.selectCapacityVictim && cache.size === cache.max) {
+      const oldestFirst = oldestCachePins(cache);
+      const victim = cacheManager.selectCapacityVictim(oldestFirst);
       oldestFirst.return();
-      // A policy can explicitly release pins, replace the manager, or resize the cache.
-      if (entries === cache && manager === cacheManager && victim && entries.size === entries.max) {
-        removeCachePin(victim, true);
-      }
-      if (entries !== cache) return;
+      if (victim) removeCachePin(victim, true);
     }
     cache.set(key, entry);
+    // The outgoing pin's onDispose can uncache this path before set() returns.
     if (!entry.active) return;
     try {
       entry.ref.on('value', entry.onValue, () => {
@@ -989,6 +984,7 @@ export default class NodeFire<
    * subsequent activity. Returning undefined from capacity selection leaves eviction to the LRU.
    */
   static setCacheManager(manager?: CacheManager): void {
+    if (cacheManagerCallbackDepth) throw new Error('Cannot set the cache manager from a callback');
     if (!manager) {
       cacheManager = undefined;
       return;
@@ -1001,6 +997,7 @@ export default class NodeFire<
     function guard<Args extends unknown[], Result>(method?: (...args: Args) => Result) {
       if (!method) return;
       return (...args: Args) => {
+        cacheManagerCallbackDepth++;
         try {
           const result = method.apply(manager, args);
           if (result && _.isFunction((result as PromiseLike<unknown>).then)) {
@@ -1010,6 +1007,8 @@ export default class NodeFire<
           return result;
         } catch {
           detach();
+        } finally {
+          cacheManagerCallbackDepth--;
         }
       };
     }
@@ -1030,6 +1029,7 @@ export default class NodeFire<
    * @param {number} max The maximum number of values to keep pinned in the cache.
    */
   static setCacheSize(max: number): void {
+    if (cacheManagerCallbackDepth) throw new Error('Cannot resize the cache from a callback');
     if (cache) cache.clear();
     if (max) {
       cache = new LRUCache({
