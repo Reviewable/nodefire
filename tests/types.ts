@@ -1,7 +1,8 @@
 import type {Reference} from 'firebase-admin/database';
 import NodeFire, {
-  type CacheStats, type ChildNodeFireOf, type InterceptOperationsCallback,
-  type OnDisconnect, type OperationDescriptor, type OperationInterceptorTrigger
+  type CacheManager, type CachePin, type CacheStats, type ChildNodeFireOf,
+  type InterceptOperationsCallback, type OnDisconnect, type OperationDescriptor,
+  type OperationInterceptorTrigger
 } from '../src';
 
 type Equal<Left, Right> =
@@ -37,6 +38,19 @@ void untyped.push({value: 1}, {timeout: 1000, debugPermissionDenied: false});
 void untyped.transaction(value => value, {
   timeout: 1000, debugPermissionDenied: false, prefetchValue: false, detectStuck: 5
 });
+const cacheManager: CacheManager = {
+  selectCapacityVictim(oldestFirst) {
+    for (const pin of oldestFirst) return pin;
+  },
+  onAccess(prefix, path, isHit) {const unusedHit: boolean = isHit;},
+  onDispose(pin: CachePin, reason) {
+    const unusedKey: string = pin.key;
+  }
+};
+NodeFire.setCacheManager(cacheManager);
+NodeFire.setCacheManager();
+declare const idlePin: CachePin;
+const unusedRemoved: boolean = NodeFire.evictCachePin(idlePin);
 const unusedCacheStats: CacheStats = NodeFire.getCacheStats();
 const unusedCacheCount: number = unusedCacheStats.count;
 const unusedCacheMaxSize: number = unusedCacheStats.maxSize;
