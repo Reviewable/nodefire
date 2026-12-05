@@ -77,7 +77,7 @@ export interface CachePin {
   readonly key: string;
 }
 
-/** Policy and lifecycle hooks for the process-wide pin cache. All hooks are optional. */
+/** Optional hooks for the process-wide pin cache. The cache is read-only inside a callback. */
 export interface CacheManager {
   /** isHit includes both exact and ancestor pins, as in getCacheStats(). */
   onAccess?(keyPrefix: string, path: string, isHit: boolean): void;
@@ -457,6 +457,7 @@ export default class NodeFire<
    *     error.  The value returned is normalized, meaning arrays are converted to objects.
    */
   get(options?: OperationOptions & {cache?: boolean}): Promise<ReadValue<Root> | null> {
+    if (options?.cache !== false) assertCacheMutable();  // Pinning runs after the interceptors.
     return invoke(
       {ref: this, method: 'get', args: []}, options,
       (opts: {cache?: boolean}) => {
@@ -487,6 +488,7 @@ export default class NodeFire<
    * hit or miss.
    */
   cache(): void {
+    assertCacheMutable();
     this._pin(false);
   }
 
@@ -525,7 +527,7 @@ export default class NodeFire<
       if (victim) removeCachePin(victim, true);
     }
     cache.set(key, entry);
-    // The outgoing pin's onDispose can uncache this path before set() returns.
+    // A disconnect delivered during disposal can already have trimmed the incoming pin.
     if (!entry.active) return;
     try {
       entry.ref.on('value', entry.onValue, () => {
@@ -546,6 +548,7 @@ export default class NodeFire<
    * @return True if the reference was cached, false otherwise.
    */
   uncache(): undefined | boolean {
+    assertCacheMutable();
     if (!cache) return;
     const key = getCacheKeyPrefix(this) + this.path;
     if (!cache.has(key)) return false;
@@ -701,6 +704,7 @@ export default class NodeFire<
       prefetchValue?: boolean
     }
   ): TransactionPromise<ReadValue<Root> | null | undefined> {
+    if (options?.prefetchValue !== false) assertCacheMutable();
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const self = this;  // easier than using => functions or binding explicitly
     options = options ?? {};
@@ -984,7 +988,7 @@ export default class NodeFire<
    * subsequent activity. Returning undefined from capacity selection leaves eviction to the LRU.
    */
   static setCacheManager(manager?: CacheManager): void {
-    if (cacheManagerCallbackDepth) throw new Error('Cannot set the cache manager from a callback');
+    assertCacheMutable();
     if (!manager) {
       cacheManager = undefined;
       return;
@@ -1018,8 +1022,9 @@ export default class NodeFire<
     cacheManager = registration;
   }
 
-  /** Evict this residency if it is still current. A stale pin cannot remove its replacement. */
+  /** Evict this residency if it is still current. Call outside cache manager callbacks. */
   static evictCachePin(pin: CachePin): boolean {
+    assertCacheMutable();
     return removeCachePin(pin, false);
   }
 
@@ -1029,7 +1034,7 @@ export default class NodeFire<
    * @param {number} max The maximum number of values to keep pinned in the cache.
    */
   static setCacheSize(max: number): void {
-    if (cacheManagerCallbackDepth) throw new Error('Cannot resize the cache from a callback');
+    assertCacheMutable();
     if (cache) cache.clear();
     if (max) {
       cache = new LRUCache({
@@ -1039,7 +1044,7 @@ export default class NodeFire<
           entry.ref.off('value', entry.onValue);
         },
         disposeAfter(entry, key, reason) {
-          // The manager can safely release another pin once the LRU finishes this removal.
+          // Report the removal once the LRU has updated its residents.
           cacheManager?.onDispose?.(
             getCachePin(entry, key), entry.capacityEviction ? 'evict' : reason);
         }
@@ -1106,6 +1111,7 @@ export default class NodeFire<
    * Resets the cache's hit and miss counters back to zero.
    */
   static resetCacheStats(): void {
+    assertCacheMutable();
     cacheHits = cacheMisses = 0;
   }
 
@@ -1319,6 +1325,12 @@ function wrapReject(
 }
 
 function noopCallback() {/* empty */}
+
+function assertCacheMutable(): void {
+  if (cacheManagerCallbackDepth) {
+    throw new Error('Cannot modify the cache from a cache manager callback');
+  }
+}
 
 // A retained pin contains only its scoped key. It cannot keep a listener or snapshot alive.
 function getCachePin(entry: CacheEntry, key: string): CachePin {

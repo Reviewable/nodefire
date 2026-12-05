@@ -45,11 +45,12 @@ const cacheManager: CacheManager = {
   onAccess(prefix, path, isHit) {const unusedHit: boolean = isHit;},
   onDispose(pin: CachePin, reason) {
     const unusedKey: string = pin.key;
-    const unusedRemoved: boolean = NodeFire.evictCachePin(pin);
   }
 };
 NodeFire.setCacheManager(cacheManager);
 NodeFire.setCacheManager();
+declare const idlePin: CachePin;
+const unusedRemoved: boolean = NodeFire.evictCachePin(idlePin);
 const unusedCacheStats: CacheStats = NodeFire.getCacheStats();
 const unusedCacheCount: number = unusedCacheStats.count;
 const unusedCacheMaxSize: number = unusedCacheStats.maxSize;

@@ -234,72 +234,121 @@ test('closing a capacity decision releases its iterator and supports deferring t
   assert.equal(victim.reason, 'evict');
 });
 
-test('callbacks can release pins and choose a victim but cannot reconfigure the cache', () => {
+test('an exact hit keeps its listener when onAccess tries to evict its pin', async () => {
+  const raw = new FakeReference();
+  const ref = new NodeFire(raw).childRaw('value');
+  raw.emit('/value', snapshot(1));
+  const pins = [];
+  let hits = 0;
+  NodeFire.setCacheSize(1);
+  NodeFire.setCacheManager({
+    onAdmit(pin) {pins.push(pin);},
+    onAccess(prefix, path, isHit) {
+      if (!isHit) return;
+      assert.throws(() => NodeFire.evictCachePin(pins[0]), /cache manager callback/);
+      hits++;
+    }
+  });
+  ref.cache();
+  ref.cache();
+  assert.equal(await ref.get(), 1);
+  assert.equal(hits, 2);
+  assert.equal(pins.length, 1);
+  assert.equal(raw.valueListenerAdds.get('/value'), 1);
+  assert.equal(raw.events.callbacks.get('/value').size, 1);
+});
+
+test('capacity selection visits every candidate in order despite attempted mutations', () => {
   const raw = new FakeReference();
   const root = new NodeFire(raw);
   NodeFire.setCacheSize(3);
   for (const path of ['a', 'b', 'c']) root.childRaw(path).cache();
-  const disposed = [];
+  const seen = [], disposed = [];
   NodeFire.setCacheManager({
-    onAccess() {
-      assert.throws(() => NodeFire.setCacheSize(0), /from a callback/);
-    },
     selectCapacityVictim(oldestFirst) {
-      const [oldest, , newest] = oldestFirst;
-      NodeFire.evictCachePin(oldest);  // Runs a nested onDispose and frees a slot.
-      assert.throws(() => NodeFire.setCacheManager({}), /from a callback/);
-      assert.throws(() => NodeFire.setCacheManager(), /from a callback/);
+      let newest;
+      for (const pin of oldestFirst) {
+        if (!seen.length) {
+          assert.throws(() => NodeFire.evictCachePin(pin), /cache manager callback/);
+          assert.throws(() => root.childRaw('b').uncache(), /cache manager callback/);
+          assert.throws(() => root.childRaw('b').cache(), /cache manager callback/);
+        }
+        seen.push(pin.key.slice(-2));
+        newest = pin;
+      }
       return newest;
     },
     onDispose(pin, reason) {disposed.push([pin.key.slice(-2), reason]);}
   });
   root.childRaw('d').cache();
-  assert.deepEqual(disposed, [['/a', 'delete'], ['/c', 'evict']]);
-  assert.equal(NodeFire.getCacheStats().maxSize, 3);
+  assert.deepEqual(seen, ['/a', '/b', '/c']);
+  assert.deepEqual(disposed, [['/c', 'evict']]);
   const listeners = _.map(['a', 'b', 'c', 'd'], path => raw.events.callbacks.get('/' + path).size);
-  assert.deepEqual(listeners, [0, 1, 0, 1]);
+  assert.deepEqual(listeners, [1, 1, 0, 1]);
 });
 
-test('uncaching an incoming pin during disposal skips its listener registration', () => {
+test('callbacks reject cache changes before scheduling reads or transaction prefetch', async () => {
   const raw = new FakeReference();
-  const root = new NodeFire(raw);
-  const incoming = root.childRaw('incoming');
+  const ref = new NodeFire(raw).childRaw('value');
+  raw.emit('/value', snapshot(1));
   NodeFire.setCacheSize(1);
-  root.childRaw('oldest').cache();
-  let removed;
+  let count, read, transaction;
   NodeFire.setCacheManager({
-    onDispose(pin, reason) {
-      if (reason === 'evict') removed = incoming.uncache();
+    onAdmit() {
+      assert.throws(() => NodeFire.setCacheSize(0), /cache manager callback/);
+      assert.throws(() => NodeFire.setCacheManager({}), /cache manager callback/);
+      assert.throws(() => NodeFire.setCacheManager(), /cache manager callback/);
+      assert.throws(() => NodeFire.resetCacheStats(), /cache manager callback/);
+      assert.throws(() => ref.get(), /cache manager callback/);
+      assert.throws(() => ref.transaction(() => undefined), /cache manager callback/);
+      count = NodeFire.getCacheStats().count;
+      read = ref.get({cache: false});
+      transaction = ref.transaction(value => value, {prefetchValue: false});
     }
   });
-  incoming.cache();
-  assert.equal(removed, true);
-  assert.equal(NodeFire.getCacheCount(), 0);
-  assert.equal(raw.events.callbacks.get('/oldest').size, 0);
-  assert.equal(raw.events.callbacks.has('/incoming'), false);
+  ref.cache();
+  assert.equal(count, 1);
+  assert.equal(await read, 1);
+  assert.equal(await transaction, 1);
+  assert.equal(NodeFire.getCacheStats().hits, 0);
+  assert.equal(raw.valueListenerAdds.get('/value'), 1);
 });
 
-test('a stale capacity decision falls back to the LRU and explicit eviction is reentrant', () => {
+test('resizing or disabling the cache cannot orphan a listener from onDispose', () => {
+  for (const size of [2, 0]) {
+    const raw = new FakeReference();
+    const root = new NodeFire(raw);
+    NodeFire.setCacheSize(1);
+    root.childRaw('primary').cache();
+    let disposals = 0;
+    NodeFire.setCacheManager({
+      onDispose() {
+        disposals++;
+        root.childRaw('fallback').cache();  // An uncaught violation detaches this manager.
+      }
+    });
+    NodeFire.setCacheSize(size);
+    assert.equal(disposals, 1);
+    assert.equal(NodeFire.getCacheStats().maxSize, size);
+    assert.equal(NodeFire.getCacheCount(), 0);
+    assert.equal(raw.events.callbacks.get('/primary').size, 0);
+    assert.equal(raw.valueListenerAdds.has('/fallback'), false);
+  }
+});
+
+test('a stale capacity decision falls back to the LRU', () => {
   const raw = new FakeReference();
   const root = new NodeFire(raw);
   const pins = new Map(), disposed = [];
-  let stale = null, releaseOnRemoval;
   NodeFire.setCacheSize(2);
   NodeFire.setCacheManager({
     onAdmit(pin, path) {pins.set(path, pin);},
-    selectCapacityVictim() {return stale;},
-    onDispose(pin, reason) {
-      disposed.push([pin, reason]);
-      if (releaseOnRemoval) {
-        const other = releaseOnRemoval;
-        releaseOnRemoval = undefined;
-        NodeFire.evictCachePin(other);
-      }
-    }
+    selectCapacityVictim() {return disposed[0]?.[0];},  // Nominate the first removed pin.
+    onDispose(pin, reason) {disposed.push([pin, reason]);}
   });
   const a = root.childRaw('a');
   a.cache();
-  stale = pins.get('/a');
+  const stale = pins.get('/a');
   a.uncache();
   root.childRaw('b').cache();
   a.cache();
@@ -307,10 +356,8 @@ test('a stale capacity decision falls back to the LRU and explicit eviction is r
   assert.deepEqual(disposed, [[stale, 'delete'], [pins.get('/b'), 'evict']]);
   assert.equal(raw.events.callbacks.get('/a').size, 1);
   assert.equal(NodeFire.evictCachePin({key: stale.key}), false);
-  releaseOnRemoval = pins.get('/c');
   assert.equal(NodeFire.evictCachePin(pins.get('/a')), true);
-  assert.equal(NodeFire.getCacheCount(), 0);
-  assert.deepEqual(disposed.slice(-2), [[pins.get('/a'), 'delete'], [pins.get('/c'), 'delete']]);
+  assert.equal(NodeFire.getCacheCount(), 1);
 });
 
 test('a late rejection leaves a replacement cache manager installed', async () => {
@@ -660,23 +707,31 @@ test('does not refresh ancestor recency while checking for indirect hits', () =>
   assert.equal(descendant.uncache(), true);
 });
 
-test('tracks disconnects and trims the cache per database instance', () => {
+test('disconnect trims every pin for its database when onDispose tries to release the next', () => {
   NodeFire.setCacheSize(10);
-  const firstReference = new FakeReference('/', 'disconnect-app', 'first-database');
-  const secondReference = new FakeReference('/', 'disconnect-app', 'second-database');
-  const first = new NodeFire(firstReference).childRaw('value');
-  const second = new NodeFire(secondReference).childRaw('value');
-
-  first.cache();
-  second.cache();
-  firstReference.emitConnected(false);
-
-  assert.equal(first.uncache(), false);
-  assert.equal(second.uncache(), true);
-
-  second.cache();
-  secondReference.emitConnected(false);
-  assert.equal(second.uncache(), false);
+  const raw = new FakeReference('/', 'disconnect-app', 'first-database');
+  const otherRaw = new FakeReference('/', 'disconnect-app', 'second-database');
+  const root = new NodeFire(raw), other = new NodeFire(otherRaw).childRaw('b');
+  const pins = new Map(), disposed = [];
+  other.cache();
+  NodeFire.setCacheManager({
+    onAdmit(pin, path) {pins.set(path, pin);},
+    onDispose(pin) {
+      if (pin === pins.get('/c')) {
+        assert.throws(() => NodeFire.evictCachePin(pins.get('/b')), /cache manager callback/);
+      }
+      disposed.push(pin.key.slice(-2));
+    }
+  });
+  for (const path of ['a', 'b', 'c']) root.childRaw(path).cache();
+  raw.emitConnected(false);
+  assert.deepEqual(disposed, ['/c', '/b', '/a']);
+  for (const path of disposed) assert.equal(raw.events.callbacks.get(path).size, 0);
+  assert.equal(NodeFire.getCacheCount(), 1);
+  assert.equal(otherRaw.events.callbacks.get('/b').size, 1);
+  otherRaw.emitConnected(false);
+  assert.equal(otherRaw.events.callbacks.get('/b').size, 0);
+  assert.equal(NodeFire.getCacheCount(), 0);
 });
 
 test('does not trim a database whose identity extends another database identity', () => {

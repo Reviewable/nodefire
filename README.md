@@ -200,13 +200,15 @@ static interceptOperations(callback, trigger = 'before')
  * can retain it across an idle interval and distinguish a later admission of the same key.
  *
  * selectCapacityVictim(oldestFirst) can return a current pin to evict. Returning undefined or
- * a stale pin leaves the choice to the LRU. A current selection is honored even if the manager
- * released another pin in the meantime. Iteration is synchronous and preserves recency.
+ * a stale pin leaves the choice to the LRU. Iteration is synchronous and preserves recency.
  * A shadow policy can record its preferred victim and return undefined. onDispose(pin, reason)
  * reports the actual removal, including 'evict' for either kind of capacity decision.
  *
- * Call setCacheSize and setCacheManager outside manager callbacks. Both throw if called inside
- * a callback. Managers can release individual pins from a callback using evictCachePin.
+ * The pin cache is read-only while a manager callback runs. Callbacks can inspect stats and
+ * return a capacity victim. Pinning, unpinning, explicit eviction, resetting stats and changing
+ * cache configuration throw synchronously. This also applies to starting a get with caching or a
+ * transaction with prefetch enabled. For idle eviction, retain the pin and call evictCachePin
+ * after the callback returns, for example from a timer.
  * A thrown exception or rejected promise detaches that registration. The cache operation
  * proceeds. Capacity selection must return synchronously.
  */
