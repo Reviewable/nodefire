@@ -360,6 +360,22 @@ test('a stale capacity decision falls back to the LRU', () => {
   assert.equal(NodeFire.getCacheCount(), 1);
 });
 
+test('a fulfilled thenable leaves the cache manager installed', async () => {
+  NodeFire.setCacheSize(1);
+  const ref = new NodeFire(new FakeReference()).childRaw('value');
+  const hits = [];
+  NodeFire.setCacheManager({
+    onAccess(prefix, path, hit) {
+      hits.push(hit);
+      return {then(resolve) {resolve();}};
+    }
+  });
+  ref.cache();
+  await nextTurn();
+  ref.cache();
+  assert.deepEqual(hits, [false, true]);
+});
+
 test('a late rejection leaves a replacement cache manager installed', async () => {
   NodeFire.setCacheSize(1);
   const ref = new NodeFire(new FakeReference()).childRaw('value');

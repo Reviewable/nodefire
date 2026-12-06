@@ -538,7 +538,7 @@ export default class NodeFire<
       throw error;
     }
     if (entry.active) {
-      cacheManager?.onAdmit?.(getCachePin(entry, key), this.path, entry.onValue);
+      cacheManager?.onAdmit?.(getCachePin(entry, key), path, entry.onValue);
     }
     return entry;
   }
@@ -1004,8 +1004,9 @@ export default class NodeFire<
         cacheManagerCallbackDepth++;
         try {
           const result = method.apply(manager, args);
-          if (result && _.isFunction((result as PromiseLike<unknown>).then)) {
-            void Promise.resolve(result).catch(detach);
+          const thenable = result as PromiseLike<unknown> | undefined;
+          if (_.isFunction(thenable?.then)) {
+            void Promise.resolve(thenable).catch(detach);
             return;
           }
           return result;
