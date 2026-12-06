@@ -190,6 +190,37 @@ enablePermissionDebugging(legacySecret)
 static interceptOperations(callback, trigger = 'before')
 
 /**
+ * Install a policy for the process-wide pin cache. Pass no manager to detach it. The manager
+ * starts receiving calls with the next operation. Each of its methods is optional.
+ *
+ * onAccess(keyPrefix, path, isHit) reports whether the path or an ancestor was pinned at lookup.
+ * onReadThrough(query) reports a filtered or uncached read that may use a covering pin.
+ * onAdmit(pin, path, listener) supplies the identity of the registered value listener.
+ * A CachePin contains only its scoped key. Its identity lasts for one residency, so a policy
+ * can retain it across an idle interval and distinguish a later admission of the same key.
+ *
+ * selectCapacityVictim(oldestFirst) can return a current pin to evict. Returning undefined or
+ * a stale pin leaves the choice to the LRU. Iteration is synchronous and preserves recency.
+ * A shadow policy can record its preferred victim and return undefined. onDispose(pin, reason)
+ * reports the actual removal, including 'evict' for either kind of capacity decision.
+ *
+ * The pin cache is read-only while a manager callback runs. Callbacks can inspect stats and
+ * return a capacity victim. Pinning, unpinning, explicit eviction, resetting stats and changing
+ * cache configuration throw synchronously. This also applies to starting a get with caching or a
+ * transaction with prefetch enabled. For idle eviction, retain the pin and call evictCachePin
+ * after the callback returns, for example from a timer.
+ * A thrown exception or rejected promise detaches that registration. The cache operation
+ * proceeds. Capacity selection must return synchronously.
+ */
+static setCacheManager(manager?)
+
+/**
+ * Evict the exact residency, for example when an idle timer expires. Returns true if the pin
+ * was still current and was removed. Explicit removals report 'delete' to onDispose.
+ */
+static evictCachePin(pin)
+
+/**
  * Sets the maximum number of values to keep pinned and updated in the cache.  The cache is not used
  * unless you set a non-zero maximum.  Setting a new size clears the cache.
  * @param {number} max The maximum number of values to keep pinned in the cache.
